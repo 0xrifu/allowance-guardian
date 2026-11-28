@@ -125,11 +125,19 @@ contract AllowanceGuardianTest is Test {
     }
 
     function testSubscriptionRegistered() public view {
-        assertEq(system.subscriptionsCount(), 1);
+        assertEq(system.subscriptionsCount(), 3);
         (uint256 chainId, address contractAddress, uint256 topic0,,,) = system.subscriptions(0);
         assertEq(chainId, 84532);
         assertEq(contractAddress, address(token));
         assertEq(topic0, guardian.APPROVAL_TOPIC0());
+
+        (, address policyContract, uint256 policyTopic0,,,) = system.subscriptions(1);
+        assertEq(policyContract, address(vault));
+        assertEq(policyTopic0, guardian.SAFE_LIMIT_SET_TOPIC0());
+
+        (, address trustedContract, uint256 trustedTopic0,,,) = system.subscriptions(2);
+        assertEq(trustedContract, address(vault));
+        assertEq(trustedTopic0, guardian.TRUSTED_SET_TOPIC0());
     }
 
     function testDangerousApprovalTriggersCallbackAndRevoke() public {
@@ -190,6 +198,66 @@ contract AllowanceGuardianTest is Test {
         assertEq(guardian.approvalsSeen(), 0);
     }
 
+    function testLoweringLimitRevalidatesExistingApproval() public {
+        vault.approveSpender(evil, 50e6);
+        assertEq(vault.trackedSpendersCount(), 1);
+
+        vm.prank(SYSTEM_ADDR);
+        guardian.react(_approvalLog(address(vault), evil, 50e6));
+        assertEq(system.callbacksCount(), 0);
+
+        vault.setSafeLimit(10e6);
+
+        vm.prank(SYSTEM_ADDR);
+        guardian.react(_safeLimitLog(10e6));
+        assertEq(guardian.safeLimit(), 10e6);
+        assertEq(guardian.revalidationsRequested(), 1);
+        assertEq(system.callbacksCount(), 1);
+
+        vm.prank(address(proxy));
+        uint256 revoked = vault.onPolicyChanged(address(guardian));
+        assertEq(revoked, 1);
+        assertEq(token.allowance(address(vault), evil), 0);
+    }
+
+    function testUntrustingRevalidatesExistingApproval() public {
+        vault.setTrusted(evil, true);
+        vault.approveSpender(evil, type(uint256).max);
+
+        vm.prank(SYSTEM_ADDR);
+        guardian.react(_approvalLog(address(vault), evil, type(uint256).max));
+        assertEq(system.callbacksCount(), 1);
+
+        vm.prank(address(proxy));
+        vault.onApproval(address(guardian), evil, type(uint256).max);
+        assertEq(token.allowance(address(vault), evil), type(uint256).max);
+
+        vault.setTrusted(evil, false);
+
+        vm.prank(SYSTEM_ADDR);
+        guardian.react(_trustedLog(evil, false));
+        assertEq(guardian.revalidationsRequested(), 1);
+        assertEq(system.callbacksCount(), 2);
+
+        vm.prank(address(proxy));
+        uint256 revoked = vault.onPolicyChanged(address(guardian));
+        assertEq(revoked, 1);
+        assertEq(token.allowance(address(vault), evil), 0);
+    }
+
+    function testForgedPolicyCallbackReverts() public {
+        vault.approveSpender(evil, type(uint256).max);
+
+        vm.expectRevert();
+        vault.onPolicyChanged(address(guardian));
+
+        vm.prank(address(proxy));
+        vm.expectRevert();
+        vault.onPolicyChanged(other);
+
+        assertEq(token.allowance(address(vault), evil), type(uint256).max);
+    }
+
     function testForgedReactReverts() public {
         vm.expectRevert();
         guardian.react(_approvalLog(address(vault), evil, type(uint256).max));
@@ -208,6 +276,40 @@ contract AllowanceGuardianTest is Test {
         vault.onApproval(other, evil, type(uint256).max);
 
         assertEq(token.allowance(address(vault), evil), type(uint256).max);
+    }
+
+    function _safeLimitLog(uint256 safeLimit_) internal view returns (IReactive.LogRecord memory) {
+        return IReactive.LogRecord({
+            chainId: 84532,
+            contractAddress: address(vault),
+            topic0: uint256(keccak256("SafeLimitSet(uint256)")),
+            topic1: 0,
+            topic2: 0,
+            topic3: 0,
+            data: abi.encode(safeLimit_),
+            blockNumber: 124,
+            opCode: 1,
+            blockHash: 0,
+            txHash: 0xDEF,
+            logIndex: 0
+        });
+    }
+
+    function _trustedLog(address spender_, bool trusted_) internal view returns (IReactive.LogRecord memory) {
+        return IReactive.LogRecord({
+            chainId: 84532,
+            contractAddress: address(vault),
+            topic0: uint256(keccak256("TrustedSet(address,bool)")),
+            topic1: uint256(uint160(spender_)),
+            topic2: 0,
+            topic3: 0,
+            data: abi.encode(trusted_),
+            blockNumber: 125,
+            opCode: 2,
+            blockHash: 0,
+            txHash: 0xF00D,
+            logIndex: 0
+        });
     }
 
     function _decodePayload(bytes memory payload)

@@ -36,6 +36,12 @@ contract GuardianVault is AbstractCallback {
     /// @notice Spenders the owner explicitly trusts, exempt from revocation.
     mapping(address => bool) public trusted;
 
+    /// @notice Every spender the vault has approved, kept for policy revalidation.
+    address[] public trackedSpenders;
+
+    /// @notice Whether a spender is already in `trackedSpenders`.
+    mapping(address => bool) public isTrackedSpender;
+
     uint256 public totalRevokes;
     address public lastRevokedSpender;
     uint256 public lastRevokedAmount;
@@ -47,6 +53,8 @@ contract GuardianVault is AbstractCallback {
     event SafeLimitSet(uint256 safeLimit);
     event ApprovalRevoked(address indexed spender, uint256 revokedAmount);
     event ApprovalIgnored(address indexed spender, uint256 amount, IgnoreReason reason);
+    event SpenderTracked(address indexed spender);
+    event PolicyRevalidated(uint256 revokedCount);
 
     error NotOwner(address caller);
 
@@ -84,6 +92,7 @@ contract GuardianVault is AbstractCallback {
     /// @dev This is the action the guardian watches. Dangerous approvals made here are
     ///      revoked automatically by the reactive loop.
     function approveSpender(address spender, uint256 amount) external onlyOwner {
+        _trackSpender(spender);
         token.approve(spender, amount);
         emit SpenderApproved(spender, amount);
     }
@@ -107,6 +116,7 @@ contract GuardianVault is AbstractCallback {
         onlyServiceProvider
         onlyCallbackSender(reactive_)
     {
+        _trackSpender(spender_);
         uint256 current = token.allowance(address(this), spender_);
         if (current == 0) {
             emit ApprovalIgnored(spender_, amount_, IgnoreReason.AlreadyZero);
@@ -120,11 +130,54 @@ contract GuardianVault is AbstractCallback {
             emit ApprovalIgnored(spender_, current, IgnoreReason.WithinSafeLimit);
             return;
         }
-        token.approve(spender_, 0);
+        _revoke(spender_, current);
+    }
+
+    /// @notice Callback entry point for policy changes (safe-limit or trusted-list updates).
+    /// @dev Policy changes emit no new `Approval` event, so the guardian watches the vault's
+    ///      policy events and calls back here. Every tracked spender is re-checked against the
+    ///      live policy, and allowances that no longer fit are revoked.
+    function onPolicyChanged(address reactive_)
+        external
+        onlyServiceProvider
+        onlyCallbackSender(reactive_)
+        returns (uint256 revokedCount)
+    {
+        revokedCount = _revalidateAll();
+        emit PolicyRevalidated(revokedCount);
+    }
+
+    /// @notice Number of spenders tracked for policy revalidation.
+    function trackedSpendersCount() external view returns (uint256) {
+        return trackedSpenders.length;
+    }
+
+    function _trackSpender(address spender) internal {
+        if (spender == address(0) || isTrackedSpender[spender]) return;
+        isTrackedSpender[spender] = true;
+        trackedSpenders.push(spender);
+        emit SpenderTracked(spender);
+    }
+
+    function _revoke(address spender, uint256 current) internal {
+        token.approve(spender, 0);
         totalRevokes++;
-        lastRevokedSpender = spender_;
+        lastRevokedSpender = spender;
         lastRevokedAmount = current;
-        emit ApprovalRevoked(spender_, current);
+        emit ApprovalRevoked(spender, current);
+    }
+
+    function _revalidateAll() internal returns (uint256 revokedCount) {
+        uint256 count = trackedSpenders.length;
+        for (uint256 i = 0; i < count; i++) {
+            address spender = trackedSpenders[i];
+            if (trusted[spender]) continue;
+            uint256 current = token.allowance(address(this), spender);
+            if (current > safeLimit) {
+                _revoke(spender, current);
+                revokedCount++;
+            }
+        }
     }
 
     /// @notice Settles outstanding callback debt from the vault's own balance.

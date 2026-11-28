@@ -45,7 +45,12 @@ Callback proxy ──► GuardianVault.onApproval()
 
 Policy lives in two places on purpose: the reactive contract pre-filters so
 harmless approvals cost nothing, and the vault makes the final decision, so a
-callback can never revoke an approval the owner opted into.
+callback can never revoke an approval the owner opted into. The guardian also
+subscribes to the vault's policy events. A `SafeLimitSet` event syncs the
+guardian's pre-filter to the vault's new limit, and any policy change that can
+strand a live allowance requests a revalidation callback: the vault re-checks
+every spender it has ever approved and revokes allowances that no longer fit
+the owner's policy.
 
 ## Contracts
 
@@ -87,13 +92,10 @@ approval, the reactive transaction, and the callback.
 
 Revocation is reactive, not preventive: a spender could use an excessive
 allowance inside the callback latency window, so the guardian narrows the
-exposure window rather than eliminating it. The guardian's safe limit is a
-pre-filter fixed at deployment while the vault's limit is owner-mutable; the
-vault is authoritative, and lowering the vault limit below the guardian's
-would leave approvals between the two values without callbacks. Policy
-changes also do not revalidate existing allowances, since lowering the limit
-or untrusting a spender emits no new `Approval` event. A production version
-would track spenders and revalidate them on policy changes.
+exposure window rather than eliminating it. Policy revalidation covers
+spenders approved through the vault, which is every approval the vault can
+grant, and its cost grows with the number of tracked spenders; a production
+version would page the revalidation loop for very large spender sets.
 
 ## Tests
 
@@ -101,6 +103,7 @@ would track spenders and revalidate them on policy changes.
 forge test
 ```
 
-Eight tests cover the subscription, the full revoke loop, the safe-limit and
-trusted-spender exemptions, foreign-owner filtering, and forged `react()` /
+Eleven tests cover the subscriptions, the full revoke loop, the safe-limit
+and trusted-spender exemptions, policy revalidation after lowering the limit
+or untrusting a spender, foreign-owner filtering, and forged `react()` /
 callback callers.
