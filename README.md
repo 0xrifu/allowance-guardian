@@ -8,6 +8,13 @@ on-chain revoke within callback latency. No keeper, bot, or server is involved.
 
 Built for the **Reactive Omni Buildathon** (Set It and Forget It track).
 
+## Scope of protection
+
+Guardian protects only approvals created **through the vault** (`approveSpender`).
+Approvals the owner EOA grants directly, outside the vault, are **not monitored**
+and cannot be revoked by this system. Funds are protected only while they sit
+in the vault and spenders are approved through it.
+
 ## The problem
 
 Approval drains are one of the most common wallet thefts: a user signs one
@@ -49,8 +56,18 @@ callback can never revoke an approval the owner opted into. The guardian also
 subscribes to the vault's policy events. A `SafeLimitSet` event syncs the
 guardian's pre-filter to the vault's new limit, and any policy change that can
 strand a live allowance requests a revalidation callback: the vault re-checks
-every spender it has ever approved and revokes allowances that no longer fit
-the owner's policy.
+tracked spenders in bounded pages (cursor + page size, max 50) and revokes
+allowances that no longer fit the owner's policy, pruning spenders whose
+allowance is zero and whose policy was removed.
+
+The vault is multi-token: the constructor token is the primary token, and
+additional tokens get per-token safe limits, trusted lists, and spender
+tracking. Each spender can also carry an optional per-spender cap and an
+expiry timestamp after which its approval is revoked. All token calls go
+through a local SafeERC20 implementation (`forceApprove` semantics), so
+USDT-style tokens that reject nonzero-to-nonzero approvals cannot fail
+silently. Vault ownership transfers in two steps (`transferOwnership` +
+`acceptOwnership`).
 
 ## Contracts
 
@@ -94,8 +111,8 @@ Revocation is reactive, not preventive: a spender could use an excessive
 allowance inside the callback latency window, so the guardian narrows the
 exposure window rather than eliminating it. Policy revalidation covers
 spenders approved through the vault, which is every approval the vault can
-grant, and its cost grows with the number of tracked spenders; a production
-version would page the revalidation loop for very large spender sets.
+grant; it runs in bounded pages and prunes dead spender entries, so cost per
+call stays flat as the spender set grows.
 
 ## Tests
 
@@ -103,7 +120,9 @@ version would page the revalidation loop for very large spender sets.
 forge test
 ```
 
-Eleven tests cover the subscriptions, the full revoke loop, the safe-limit
+Seventeen tests cover the subscriptions, the full revoke loop, the safe-limit
 and trusted-spender exemptions, policy revalidation after lowering the limit
-or untrusting a spender, foreign-owner filtering, and forged `react()` /
-callback callers.
+or untrusting a spender, foreign-owner filtering, forged `react()` / callback
+callers, USDT-style `forceApprove`, multi-token revocation, per-spender caps,
+approval expiry, paged revalidation with pruning, and two-step ownership
+transfer.

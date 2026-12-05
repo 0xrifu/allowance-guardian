@@ -29,12 +29,22 @@ contract AllowanceGuardian is AbstractReactive {
     uint256 public constant TRUSTED_SET_TOPIC0 =
         0x019f9731b11c764801efc18771c11821f3879118f718a4c05ba2a6d40df63784;
 
+    /// @notice keccak256("TokenSafeLimitSet(address,uint256)")
+    uint256 public constant TOKEN_SAFE_LIMIT_SET_TOPIC0 =
+        0x6fbb82af5a46f1a1c525d3304ea460dabfd84542b2cd9eca064ccdd9592d9895;
+
     address public immutable owner;
     address public immutable token;
 
     /// @notice Approvals above this amount trigger a revoke callback. Mirrors the vault's limit
     ///         and is re-synced from the vault's `SafeLimitSet` events.
     uint256 public safeLimit;
+
+    /// @notice Tokens whose Approval events are watched (primary plus added tokens).
+    mapping(address => bool) public watchedToken;
+
+    /// @notice Per-token pre-filter limit; the vault always makes the final decision.
+    mapping(address => uint256) public tokenSafeLimit;
 
     /// @notice The GuardianVault on Base Sepolia: watched owner and callback recipient.
     address public vault;
@@ -45,6 +55,7 @@ contract AllowanceGuardian is AbstractReactive {
     uint256 public revalidationsRequested;
 
     event VaultSet(address indexed vault);
+    event TokenAdded(address indexed token, uint256 safeLimit);
     event ApprovalSeen(address indexed spender, uint256 amount, uint256 originTxHash);
     event RevokeRequested(address indexed spender, uint256 amount);
     event SafeLimitSynced(uint256 safeLimit);
@@ -67,6 +78,8 @@ contract AllowanceGuardian is AbstractReactive {
         owner = msg.sender;
         token = token_;
         safeLimit = safeLimit_;
+        watchedToken[token_] = true;
+        tokenSafeLimit[token_] = safeLimit_;
         SYSTEM.subscribe(
             ORIGIN_CHAIN_ID,
             token_,
@@ -75,6 +88,21 @@ contract AllowanceGuardian is AbstractReactive {
             REACTIVE_IGNORE,
             REACTIVE_IGNORE
         );
+    }
+
+    /// @notice Adds another token to the pre-filter watch list.
+    function addToken(address token_, uint256 safeLimit_) external onlyOwner {
+        watchedToken[token_] = true;
+        tokenSafeLimit[token_] = safeLimit_;
+        SYSTEM.subscribe(
+            ORIGIN_CHAIN_ID,
+            token_,
+            APPROVAL_TOPIC0,
+            REACTIVE_IGNORE,
+            REACTIVE_IGNORE,
+            REACTIVE_IGNORE
+        );
+        emit TokenAdded(token_, safeLimit_);
     }
 
     /// @notice Points the guardian at its vault. Called once after the vault is deployed.
@@ -98,6 +126,14 @@ contract AllowanceGuardian is AbstractReactive {
             REACTIVE_IGNORE,
             REACTIVE_IGNORE
         );
+        SYSTEM.subscribe(
+            ORIGIN_CHAIN_ID,
+            vault_,
+            TOKEN_SAFE_LIMIT_SET_TOPIC0,
+            REACTIVE_IGNORE,
+            REACTIVE_IGNORE,
+            REACTIVE_IGNORE
+        );
         emit VaultSet(vault_);
     }
 
@@ -113,7 +149,7 @@ contract AllowanceGuardian is AbstractReactive {
 
         // opCode is the log's topic count: Approval carries topic0 plus two indexed fields.
         if (log_.opCode != 3) return;
-        if (log_.contractAddress != token) return;
+        if (!watchedToken[log_.contractAddress]) return;
         if (log_.topic0 != APPROVAL_TOPIC0) return;
         // topic1 is the indexed `owner` of the Approval event; only the vault's approvals matter.
         if (log_.topic1 != uint256(uint160(vault))) return;
@@ -124,14 +160,17 @@ contract AllowanceGuardian is AbstractReactive {
         approvalsSeen++;
         emit ApprovalSeen(spender, amount, log_.txHash);
 
-        if (amount <= safeLimit) return;
+        if (amount <= tokenSafeLimit[log_.contractAddress]) return;
 
-        bytes memory payload = abi.encodeWithSignature(
-            "onApproval(address,address,uint256)",
-            address(0),
-            spender,
-            amount
-        );
+        bytes memory payload = log_.contractAddress == token
+            ? abi.encodeWithSignature("onApproval(address,address,uint256)", address(0), spender, amount)
+            : abi.encodeWithSignature(
+                "onApprovalForToken(address,address,address,uint256)",
+                address(0),
+                log_.contractAddress,
+                spender,
+                amount
+            );
 
         SYSTEM.requestCallbackV_1_0(ISystemContract.CallbackConfiguration_V_1_0({
             chainId: ORIGIN_CHAIN_ID,
@@ -148,8 +187,15 @@ contract AllowanceGuardian is AbstractReactive {
         // SafeLimitSet has no indexed fields (opCode 1); TrustedSet has one (opCode 2).
         if (log_.topic0 == SAFE_LIMIT_SET_TOPIC0 && log_.opCode == 1) {
             safeLimit = abi.decode(log_.data, (uint256));
+            tokenSafeLimit[token] = safeLimit;
             policyChangesSeen++;
             emit SafeLimitSynced(safeLimit);
+            _requestRevalidation();
+        } else if (log_.topic0 == TOKEN_SAFE_LIMIT_SET_TOPIC0 && log_.opCode == 2) {
+            address token_ = address(uint160(log_.topic1));
+            tokenSafeLimit[token_] = abi.decode(log_.data, (uint256));
+            policyChangesSeen++;
+            emit SafeLimitSynced(tokenSafeLimit[token_]);
             _requestRevalidation();
         } else if (log_.topic0 == TRUSTED_SET_TOPIC0 && log_.opCode == 2) {
             address spender = address(uint160(log_.topic1));

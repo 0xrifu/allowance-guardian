@@ -68,6 +68,45 @@ contract MockCallbackProxy {
     receive() external payable {}
 }
 
+/// @notice USDT-style token: nonzero-to-nonzero approve reverts, returns false on failure paths.
+contract MockUSDT {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+        emit Transfer(address(0), to, amount);
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        require(amount == 0 || allowance[msg.sender][spender] == 0, "USDT: approve from nonzero");
+        allowance[msg.sender][spender] = amount;
+        emit Approval(msg.sender, spender, amount);
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(balanceOf[msg.sender] >= amount, "balance");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(msg.sender, to, amount);
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        require(allowance[from][msg.sender] >= amount, "allowance");
+        require(balanceOf[from] >= amount, "balance");
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(from, to, amount);
+        return true;
+    }
+}
+
 contract AllowanceGuardianTest is Test {
     address internal constant SYSTEM_ADDR = 0x8888888888888888888888888888888888888888;
     uint256 internal constant SAFE_LIMIT = 100e6; // 100 mUSDC
@@ -125,7 +164,7 @@ contract AllowanceGuardianTest is Test {
     }
 
     function testSubscriptionRegistered() public view {
-        assertEq(system.subscriptionsCount(), 3);
+        assertEq(system.subscriptionsCount(), 4);
         (uint256 chainId, address contractAddress, uint256 topic0,,,) = system.subscriptions(0);
         assertEq(chainId, 84532);
         assertEq(contractAddress, address(token));
@@ -276,6 +315,97 @@ contract AllowanceGuardianTest is Test {
         vault.onApproval(other, evil, type(uint256).max);
 
         assertEq(token.allowance(address(vault), evil), type(uint256).max);
+    }
+
+    function testForceApproveUsdtStyleToken() public {
+        MockUSDT usdt = new MockUSDT();
+        usdt.mint(owner, 1_000e6);
+        usdt.approve(address(vault), 1_000e6);
+        vault.deposit(address(usdt), 1_000e6);
+
+        vault.approveSpender(address(usdt), evil, 50e6);
+        assertEq(usdt.allowance(address(vault), evil), 50e6);
+        // Nonzero-to-nonzero would revert on a raw approve; forceApprove resets first.
+        vault.approveSpender(address(usdt), evil, 60e6);
+        assertEq(usdt.allowance(address(vault), evil), 60e6);
+    }
+
+    function testMultiTokenRevoke() public {
+        MockUSDC token2 = new MockUSDC();
+        token2.mint(owner, 1_000e6);
+        token2.approve(address(vault), 1_000e6);
+        vault.deposit(address(token2), 1_000e6);
+        vault.setTokenSafeLimit(address(token2), 10e6);
+        vault.approveSpender(address(token2), evil, 500e6);
+
+        vm.prank(address(proxy));
+        vault.onApprovalForToken(address(guardian), address(token2), evil, 500e6);
+        assertEq(token2.allowance(address(vault), evil), 0);
+        assertEq(vault.trackedSpendersCount(address(token2)), 1);
+    }
+
+    function testPerSpenderCapRevokes() public {
+        vault.setSpenderPolicy(address(token), evil, true, 5e6, 0);
+        vault.approveSpender(evil, 50e6); // under global limit, over per-spender cap
+
+        vm.prank(address(proxy));
+        vault.onApproval(address(guardian), evil, 50e6);
+        assertEq(token.allowance(address(vault), evil), 0);
+    }
+
+    function testExpiryRevokes() public {
+        vault.setSpenderPolicy(address(token), evil, false, 0, uint64(block.timestamp + 100));
+        vault.approveSpender(evil, 10e6);
+
+        vm.prank(address(proxy));
+        vault.onApproval(address(guardian), evil, 10e6);
+        assertEq(token.allowance(address(vault), evil), 10e6);
+
+        vm.warp(block.timestamp + 101);
+        vm.prank(address(proxy));
+        vault.onApproval(address(guardian), evil, 10e6);
+        assertEq(token.allowance(address(vault), evil), 0);
+    }
+
+    function testPagedRevalidationAndPruning() public {
+        address a = address(0xA1);
+        address b = address(0xB2);
+        address c = address(0xC3);
+        vault.approveSpender(a, 50e6);
+        vault.approveSpender(b, 50e6);
+        vault.approveSpender(c, 50e6);
+        vault.setSafeLimit(10e6);
+
+        (uint256 next, uint256 revoked) = vault.revalidate(address(token), 0, 2);
+        assertEq(revoked, 2);
+        assertEq(next, 2);
+
+        (uint256 next2, uint256 revoked2) = vault.revalidate(address(token), next, 2);
+        assertEq(revoked2, 1);
+        assertEq(next2, 0);
+        assertEq(token.allowance(address(vault), c), 0);
+
+        // All allowances are zero and no policy remains: next pass prunes everyone.
+        vault.revalidate(address(token), 0, 50);
+        assertEq(vault.trackedSpendersCount(), 0);
+    }
+
+    function testTwoStepOwnershipTransfer() public {
+        vault.transferOwnership(other);
+        assertEq(vault.owner(), owner);
+        assertEq(vault.pendingOwner(), other);
+
+        vm.prank(evil);
+        vm.expectRevert();
+        vault.acceptOwnership();
+
+        vm.prank(other);
+        vault.acceptOwnership();
+        assertEq(vault.owner(), other);
+        assertEq(vault.pendingOwner(), address(0));
+
+        vm.expectRevert();
+        vault.setSafeLimit(1);
     }
 
     function _safeLimitLog(uint256 safeLimit_) internal view returns (IReactive.LogRecord memory) {
